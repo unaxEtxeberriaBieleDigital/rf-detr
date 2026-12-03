@@ -39,6 +39,7 @@ from rfdetr._prediction.types import _ImageInput, _ThresholdInput
 from rfdetr.assets.coco_classes import COCO_CLASS_NAMES
 from rfdetr.assets.model_weights import download_pretrain_weights, get_model_cache_dir
 from rfdetr.config import ModelConfig, TrainConfig
+from rfdetr.datasets._aug_utils import cycle_channel_stats
 from rfdetr.datasets._keypoint_schema import (
     active_keypoint_counts,
     infer_coco_keypoint_schema,
@@ -50,6 +51,7 @@ from rfdetr.datasets.yolo import _extract_yolo_class_names, find_yolo_data_file,
 from rfdetr.inference import ModelContext, RFDETRInference, _build_model_context
 from rfdetr.models.backbone.dinov2_with_windowed_attn import _fold_layer_scales
 from rfdetr.models.ops.modules.ms_deform_attn import MSDeformAttn
+from rfdetr.models.postprocess import PostProcess
 
 # The lightweight package holds the symbol set; rfdetr.platform.models would import rfdetr_plus, which imports rfdetr.
 from rfdetr.platform import _PLUS_EXPORTS
@@ -765,12 +767,10 @@ class RFDETR:
         self.means = list(self.means)
         self.stds = list(self.stds)
 
-        # repeat means and stds for non-rgb images
+        # repeat means and stds for non-rgb images, the rule training normalization applies too
         if self.model_config.num_channels != 3:
-            from itertools import cycle
-
-            self.means = [val for _, val in zip(range(self.model_config.num_channels), cycle(self.means))]
-            self.stds = [val for _, val in zip(range(self.model_config.num_channels), cycle(self.stds))]
+            self.means = list(cycle_channel_stats(self.means, self.model_config.num_channels))
+            self.stds = list(cycle_channel_stats(self.stds, self.model_config.num_channels))
 
         self.model.inference_model = None
         self._is_optimized_for_inference = False
@@ -786,9 +786,10 @@ class RFDETR:
         """Download pre-trained weights if they are not already downloaded.
 
         Bare filenames (no directory component, e.g. ``rf-detr-base.pth``) are resolved to the model cache directory —
-        set the ``RF_HOME`` environment variable to override the location (default: ``~/.roboflow/models``). Resolution
-        happens in ``ModelConfig.expand_path`` for explicitly-provided values, and here as a fallback for field defaults
-        (which Pydantic does not validate by default).
+        set the ``RF_HOME`` environment variable to override the location; the full resolution order is documented
+        on :func:`rfdetr.assets.model_weights.get_model_cache_dir`. Resolution happens in ``ModelConfig.expand_path``
+        for explicitly-provided values, and here as a fallback for field defaults (which Pydantic does not validate by
+        default).
 
         Paths that already contain a directory component are used as-is; the parent directory is created if it does not
         yet exist.
@@ -1130,12 +1131,13 @@ class RFDETR:
         elif "rfdetr_version" in ckpt or "best_total_source" in ckpt:
             # checkpoint_best_total.pth files written before strip_checkpoint kept model_config have lost it; the
             # unstripped file they were copied from, named by best_total_source, still has it. These settings then
-            # fall back to class defaults without an error (a changed num_queries or group_detr fails loudly on the
-            # weight shapes instead), so keep warning until the caller has passed all of them.
+            # fall back to class defaults without an error (a changed group_detr fails loudly on the weight shapes
+            # instead; a num_queries below the default is padded by load_pretrain_weights, so it is listed too),
+            # so keep warning until the caller has passed all of them.
             # Both keys discriminate, because neither is present on its own in every affected file: rfdetr_version
             # reaches back to 1.7.0 but is omitted when get_version() cannot resolve a version (editable install
             # without package metadata), while best_total_source covers those but only exists since 1.9.0.
-            silent_fields = ["resolution", "num_select", "dec_layers"]
+            silent_fields = ["resolution", "num_queries", "num_select", "dec_layers"]
             segmentation_field = _mc_fields.get("segmentation_head")
             if kwargs.get("segmentation_head", getattr(segmentation_field, "default", False)) is True:
                 silent_fields.append("mask_downsample_ratio")
@@ -1603,6 +1605,13 @@ class RFDETR:
         # construction-time snapshot built from a dummy TrainConfig, so overrides like lr/lr_encoder
         # never appeared in model.model.__dict__['args'] even though the optimizer used them correctly.
         self.model.args = _namespace_from_configs(self.model_config, config)
+        # Rebuild the postprocessor too: the run may have aligned the keypoint schema to the dataset, and the one
+        # built at construction would decode the retrained head with the pretrained layout.
+        self.model.postprocess = PostProcess(
+            num_select=self.model.args.num_select,
+            num_keypoints_per_class=self.model.args.num_keypoints_per_class,
+            trace_alpha=self.model.args.postprocess_trace_alpha,
+        )
         # Mark this instance as trained so a subsequent train() call warns that it will
         # restart from pretrain_weights rather than continue from the in-memory state.
         self._has_been_trained = True
@@ -2145,10 +2154,12 @@ class RFDETR:
         coreml_neural_engine: bool = False,
         coreai_precision: str | None = None,
         openvino_precision: str | None = None,
+        openvino_static_shape: bool = False,
+        int8_keep_mlp_float: bool = False,
     ) -> Path:
         """Export the trained model to ONNX, TFLite, TensorRT, ExecuTorch, CoreML, OpenVINO, or LiteRT format.
 
-        See the `export documentation <https://rfdetr.roboflow.com/exports/>`_ for more information.
+        See the `export documentation <https://rfdetr.roboflow.com/latest/exports/>`_ for more information.
 
         Args:
             output_dir: Directory to write the exported model to.
@@ -2160,6 +2171,7 @@ class RFDETR:
             verbose: Print export progress information.
             shape: ``(height, width)`` tuple; defaults to square at model resolution.
                 Both dimensions must be divisible by ``patch_size * num_windows``.
+                OpenVINO accepts variable batches at this spatial resolution unless *openvino_static_shape* is set.
             batch_size: Static batch size to bake into the ONNX graph; a positive integer. With ``dynamic_batch=True``
                 and ``format="tensorrt"`` it is also the batch the engine's optimization profile is tuned for.
             dynamic_batch: If True, export with a dynamic batch dimension
@@ -2173,8 +2185,8 @@ class RFDETR:
                 dynamic ``.pte`` runs only at the traced batch — export one
                 ``.pte`` per batch size instead. Also unsupported for native CoreML
                 (``format="coreml"``): fixed shapes are required for reliable ANE / GPU scheduling.
-                Also refused for ``format="openvino"``, where it is not needed: omit ``dynamic_batch``;
-                the converted OpenVINO IR already accepts any batch size.
+                Also refused for ``format="openvino"``: its batch is dynamic by default. Set
+                ``openvino_static_shape=True`` for a fixed input shape.
                 Also refused for ``format="tflite"``: ``onnx2tf`` fails on the dynamic-batch graph (an ``Add``
                 against the dynamic-shaped encoder input reports mismatched dimensions) — export one ``.tflite``
                 per batch size instead. Also unsupported for ``format="litert"``: the ``.tflite`` bakes a fixed
@@ -2222,8 +2234,8 @@ class RFDETR:
                 to the ExecuTorch delegate; ``backend`` is ignored (with
                 a warning) and the native ``.mlpackage`` path always runs.
                 Detection, segmentation and keypoint models all have registry-clean and numerical-parity
-                test coverage for this format (see ``tests/export/coreml/test_coreml_op_coverage.py`` /
-                ``test_coreml_export.py``).
+                test coverage for this format (see ``tests/export/coreml/test_op_coverage.py`` /
+                ``tests/export/coreml/test_export.py``).
                 When ``"coreai"`` is selected the model is exported via ``torch.export`` + ``coreai-torch`` to an
                 Apple Core AI ``.aimodel`` (requires ``pip install rfdetr[coreai]``; the asset runs on iOS,
                 iPadOS and macOS 27 or later).
@@ -2373,6 +2385,12 @@ class RFDETR:
                 FP16 weight compression, controlling IR *storage* precision only (execution precision still
                 depends on the compiled device — not guaranteed to match eager PyTorch on non-CPU devices).
                 Ignored for every other format.
+            openvino_static_shape: Fix the OpenVINO IR input to the export batch size and spatial resolution.
+                The default preserves variable batches at the traced resolution even with an explicit shape.
+                Ignored for every other format.
+            int8_keep_mlp_float: For ONNX INT8, also keep GELU-fed weighted projections in float. This includes the
+                second layer of backbone MLPs and can include other projections, such as in segmentation heads.
+                Defaults to ``False``. Refused for ONNX without ``quantization="int8"`` and ignored for other formats.
             output_name: Full filename override (without extension), e.g. ``"my-model"``. When set, takes
                 precedence over the model's variant name (``self.size``) and the exported file is named
                 ``{output_name}.{ext}`` verbatim — this also suppresses the ``_fp32``/``_fp16``/``_{backend}``
@@ -2529,9 +2547,11 @@ class RFDETR:
             coreml_neural_engine=coreml_neural_engine,
             coreai_precision=coreai_precision,
             openvino_precision=openvino_precision,
+            openvino_static_shape=openvino_static_shape,
             quantization=quantization,
             calibration_data=calibration_data,
             max_images=max_images,
+            int8_keep_mlp_float=int8_keep_mlp_float,
             batch_size=export_batch_size,
             max_batch_size=export_max_batch_size,
             trt_metadata=trt_metadata,
@@ -3037,7 +3057,8 @@ class RFDETR:
                         f"Loaded checkpoint uses a legacy background-first keypoint schema "
                         f"num_keypoints_per_class={current_schema!r}, but the dataset infers "
                         f"active-first {inferred_schema!r}. Training will shift person from slot 1 "
-                        f"to slot 0; checkpoint head weights are now misaligned. "
+                        f"to slot 0; the pretrained class-head rows move with it when the weights are reloaded for "
+                        f"training. "
                         f"Pass num_keypoints_per_class={current_schema!r} to the model constructor "
                         f"to keep the legacy schema.",
                         UserWarning,
@@ -3157,6 +3178,8 @@ class RFDETR:
             runtime_info={"backend": "pytorch", "device": str(self.model.device)},
             # A compiled snapshot runs only the batch size it was compiled for; eager models take any.
             batch_size=self._optimized_batch_size if self._optimized_has_been_compiled else None,
+            # An optimized snapshot enforces its square resolution on every batch, compiled or not.
+            fixed_resolution=self._optimized_resolution if self._is_optimized_for_inference else None,
         )
 
     def _run_inference_batch(self, batch_tensor: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -3286,13 +3309,13 @@ class RFDETR:
             controlled by ``model_config.postprocess_trace_alpha``. ``key_points.keypoint_confidence`` is separate: it
             is a ``(num_detections, num_keypoints)`` array of per-keypoint findability scores decoded from the keypoint
             head, not a repeated copy of the detection score. When RF-DETR emits keypoint precision parameters,
-            ``key_points.data["covariance"]`` stores per-keypoint pixel-space covariance matrices with shape
-            ``(num_detections, num_keypoints, 2, 2)``. ``key_points.data["xyxy"]`` stores the corresponding detection
-            boxes as a ``(num_detections, 4)`` array in the same row order as ``key_points.xy`` because Supervision
-            ``KeyPoints`` does not have a native bounding-box field. The ``data`` dict also contains ``class_name`` and
-            ``source_shape`` as per-object arrays. When ``include_source_image=True`` for keypoint models,
-            ``source_image`` is stored as per-object data until Supervision exposes collection-level metadata for
-            ``KeyPoints``.
+            ``key_points.data["covariance"]`` stores per-keypoint pixel-scaled covariance matrices per unit normalized
+            box area, with shape ``(num_detections, num_keypoints, 2, 2)``. Multiply by the box area divided by the
+            image area to estimate pixel-space error covariance. ``key_points.data["xyxy"]`` stores the corresponding
+            detection boxes as a ``(num_detections, 4)`` array in the same row order as ``key_points.xy`` because
+            Supervision ``KeyPoints`` does not have a native bounding-box field. The ``data`` dict also contains
+            ``class_name`` and ``source_shape`` as per-object arrays. When ``include_source_image=True`` for keypoint
+            models, ``source_image`` is stored per object until Supervision supports collection-level metadata.
 
         Note:
             For ``Detections`` outputs, ``source_image`` moved from ``detections.data`` to ``detections.metadata``.
@@ -3358,7 +3381,13 @@ class RFDETR:
         if isinstance(images, torch.Tensor) and images.ndim == 4:
             images = list(images.unbind(0))
         return _predict_batch(
-            self._prediction_context, images, threshold, shape, patch_size, include_source_image, antialias
+            self._prediction_context,
+            images,
+            threshold,
+            shape,
+            patch_size,
+            include_source_image,
+            antialias,
         )
 
     def deploy_to_roboflow(

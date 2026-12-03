@@ -54,6 +54,7 @@ from rfdetr.export._tflite.exporter import (
 )
 from rfdetr.export.imports import _IS_ONNX_GRAPHSURGEON_INSTALLED, _IS_ONNX_INSTALLED, _IS_ONNXRUNTIME_INSTALLED
 from tests._markers import _requires_onnx
+from tests._oriented_photo import upright_reference, write_oriented_photo
 
 _requires_onnx2tf = pytest.mark.skipif(not _IS_ONNX2TF_AVAILABLE, reason="onnx2tf not installed")
 
@@ -1140,6 +1141,21 @@ class TestLoadCalibrationImages:
             "PIL's default resize unexpectedly matches the reference; this test no longer discriminates."
         )
 
+    def test_tagged_photo_loads_as_its_upright_copy(self, tmp_path: Path) -> None:
+        """A photo with EXIF orientation 6 loads as its upright copy does, as training and ``predict()`` see it."""
+        from PIL import Image
+
+        tagged_dir, upright_dir = tmp_path / "tagged", tmp_path / "upright"
+        tagged_dir.mkdir()
+        upright_dir.mkdir()
+        write_oriented_photo(tagged_dir / "photo.png", 6, width=64, height=32)
+        Image.fromarray(upright_reference(tagged_dir / "photo.png")).save(upright_dir / "photo.png")
+        expected = _load_calibration_images(upright_dir, height=48, width=24)
+
+        result = _load_calibration_images(tagged_dir, height=48, width=24)
+
+        np.testing.assert_array_equal(result, expected)
+
     def test_respects_max_images(self, tmp_path: Path) -> None:
         """At most ``max_images`` images are loaded from the directory."""
         self._make_images(tmp_path, count=10)
@@ -1750,7 +1766,8 @@ class TestExportTflitePreloadOrder:
 
 
 class TestTFKerasCheck:
-    """``_check_tf_keras_available`` passes an installed tf-keras; a missing one is covered in ``test_export``.
+    """``_check_tf_keras_available`` passes an installed tf-keras; a missing one is covered in
+    ``tests/export/api/test_validation.py``.
 
     No CI job installs the ``[tflite]`` extra, so these stand in for the real package the check must not refuse.
     """
@@ -2066,7 +2083,8 @@ class TestTFLitePreloadOrdering:
     a 0%-CPU hang with no traceback (issue #1322). ``TFLiteExporter`` guards that by calling
     ``preload_tensorflow_before_onnx()`` before it touches the ONNX stage. This class pins that the preload really does
     run first; that loading the exporter module imports no ONNX package is pinned by
-    ``TestExportDependencyCheck::test_loading_the_exporter_imports_no_onnx_package`` in ``test_export.py``.
+    ``TestExportDependencyCheck::test_loading_the_exporter_imports_no_onnx_package``
+    in ``tests/export/api/test_validation.py``.
     """
 
     def test_preload_runs_before_the_onnx_stage(self, tmp_path: Path, mocker) -> None:
